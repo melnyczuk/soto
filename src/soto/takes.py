@@ -26,8 +26,8 @@ A take's file is never written twice: a new idea is a new take. `@t002` (or
 `@A4S03_t002` for another scene's) in the command stands for that take's
 master, so a take can be made from another. The generation commands
 (transition, bridge, extend, dream) are spliced into their footage with
-`crossfade` (--fade frames) straight into the master; `expand` writes it
-directly. With --cloud the generation runs on Modal (see cloud.py) and the
+`crossfade` (--fade frames) straight into the master; `expand` and
+`degrade` write it directly. With --cloud the generation runs on Modal (see cloud.py) and the
 splice here.
 """
 
@@ -54,6 +54,8 @@ FIELDS = ("take", "status", "created", "brief", "parent", "command", "seed", "wh
           "file", "note")
 # Commands whose output is the model's frames alone, spliced in by crossfade.
 _SPLICED = ("transition", "bridge", "extend", "dream")
+# Commands that write the master themselves.
+_DIRECT = ("expand", "degrade")
 # Commands that keep a work dir (--work).
 _WORKED = ("transition", "bridge", "extend", "expand")
 _SCENE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -163,8 +165,8 @@ def run(
     if not args:
         raise typer.BadParameter("give the soto command after --, e.g. -- extend clip.mp4 --frames 32")
     command = args[0]
-    if command not in (*_SPLICED, "expand"):
-        raise typer.BadParameter(f"{command!r}: takes are made with {', '.join((*_SPLICED, 'expand'))}")
+    if command not in (*_SPLICED, *_DIRECT):
+        raise typer.BadParameter(f"{command!r}: takes are made with {', '.join((*_SPLICED, *_DIRECT))}")
     if _has(args, "-o", "--output", "--work", "--no-work", "--no-metadata"):
         raise typer.BadParameter("leave out -o, --work, --no-work and --no-metadata: the take sets them")
 

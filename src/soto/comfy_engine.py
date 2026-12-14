@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy
 import torch
@@ -124,6 +125,20 @@ def _bootstrap() -> None:
     import comfy.extra_samplers.uni_pc as uni_pc
 
     uni_pc.trange = functools.partial(uni_pc.trange, colour="magenta", dynamic_ncols=True)
+
+
+def load_vae(path: Path):
+    """A VAE file, any kind ComfyUI recognises (Wan, Flux, SD...), loaded as
+    a comfy.sd.VAE: `.encode((N, H, W, 3) in [0, 1])` gives its latent, and
+    `.decode(latent)` the pixels again. For `soto degrade`'s vae stage."""
+    _bootstrap()
+    import comfy.sd
+    import comfy.utils
+
+    sd, metadata = comfy.utils.load_torch_file(str(path), return_metadata=True)
+    vae = comfy.sd.VAE(sd=sd, metadata=metadata)
+    vae.throw_exception_if_invalid()
+    return vae
 
 
 def _call(node_cls, **kwargs):

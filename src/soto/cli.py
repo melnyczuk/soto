@@ -5,6 +5,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import typer
 
 from soto import config, workdir
@@ -817,7 +818,7 @@ def dream(
     your own with `soto train`)."""
     import torch
 
-    from soto import pix2pixhd, video
+    from soto import device as soto_device, pix2pixhd, video
 
     _check_lossless_output(output)
     log = RunLog("dream", enabled=not no_metadata)
@@ -947,7 +948,7 @@ def train(
     import numpy as np
     import torch
 
-    from soto import pix2pixhd, pix2pixhd_train as pt, video
+    from soto import device as soto_device, pix2pixhd, pix2pixhd_train as pt, video
 
     if resume and init:
         raise typer.BadParameter("--resume continues from its own saved state, so it can't take --init too",
@@ -1652,6 +1653,194 @@ def crossfade(
                        audio=(sources[audio["source"]][0], audio["offset_frames"] / info.fps) if audio else None)
         shutil.rmtree(conform_dir, ignore_errors=True)
         _print_done(output, None, None, log, info.fps, generated=False)
+
+
+_DEGRADE_STAGE_HELP = (
+    "A stage, KIND[:VALUE,key=value,...]; repeat -s for a chain, applied in order. Every stage takes n= "
+    "(generations: how many times it's applied back to back). Kinds: ae, vae, nic, upscale; "
+    "`soto degrade --stages` lists their keys. E.g. -s ae:fire,n=10 -s nic:q=1"
+)
+
+
+def _parse_cycles(spec: str, repeat: int) -> list[int]:
+    try:
+        cycles = sorted({int(x) for x in spec.split(",") if x.strip()})
+    except ValueError:
+        raise typer.BadParameter("a list of cycle numbers, e.g. 1,5,20", param_hint="--keep") from None
+    if any(not 1 <= c <= repeat for c in cycles):
+        raise typer.BadParameter(f"cycles are 1 to --repeat ({repeat})", param_hint="--keep")
+    return cycles
+
+
+@app.command()
+def degrade(
+    clip: Path = typer.Argument(None, exists=True, dir_okay=False, help="Clip to degrade."),
+    output: Path = typer.Option(
+        None, "-o", "--output",
+        help="Output path: .mov is ProRes 422 HQ (for Resolve), .mkv lossless FFV1, anything else H.264. "
+        "Default outputs/<clip name>-degraded.mov.",
+    ),
+    stage: list[str] = typer.Option(None, "-s", "--stage", help=_DEGRADE_STAGE_HELP),
+    repeat: int = typer.Option(
+        1, "--repeat", min=1, help="Run the whole chain this many times, each cycle over the last one's output."
+    ),
+    keep: str = typer.Option(
+        None, "--keep",
+        help="Also write these cycles of --repeat (e.g. 1,5,20), as <output>.r005.<ext> etc., to compare "
+        "strengths from one run. The last cycle is always the output itself.",
+    ),
+    start: float = typer.Option(None, "--start", min=0, help="Start this many seconds into the clip."),
+    duration: float = typer.Option(None, "--duration", min=0, help="Only this many seconds of the clip."),
+    sheet: int = typer.Option(
+        0, "--sheet", min=0,
+        help="Also write <output>.sheet.png: this many frames across the clip, one row for the source and one "
+        "for each written cycle, in order.",
+    ),
+    seed: int = typer.Option(None, "--seed", help="Seed for the stages that use randomness (vae noise)."),
+    list_stages: bool = typer.Option(False, "--stages", help="List the stage kinds and their keys, and exit."),
+    no_metadata: bool = typer.Option(False, "--no-metadata", help=_NO_METADATA_HELP),
+) -> None:
+    """Wear a clip down through models, again and again: autoencoders
+    trained on your footage, pretrained VAEs, learned image codecs and
+    super-resolution. What survives is what each architecture can carry."""
+    from soto import degrade as dg
+
+    if list_stages:
+        print(dg.stages_help())
+        raise typer.Exit()
+    if clip is None:
+        raise typer.BadParameter("give a clip", param_hint="CLIP")
+    if not stage:
+        raise typer.BadParameter("give at least one stage, e.g. -s ae:fire,n=10", param_hint="--stage")
+    try:
+        stages = [dg.parse(s) for s in stage]
+    except ValueError as e:
+        raise typer.BadParameter(str(e), param_hint="--stage") from None
+    cycles = _parse_cycles(keep, repeat) if keep else []
+    if output is None:
+        output = Path("outputs") / f"{clip.stem}-degraded.mov"
+    if output.resolve() == clip.resolve():
+        raise typer.BadParameter("must not be the clip itself", param_hint="--output")
+
+    from soto import video
+
+    log = RunLog("degrade", enabled=not no_metadata)
+    with log.guard(output):
+        info = video.probe(clip)
+        log.input("clip", clip, info, [])
+        resolved_seed = _resolve_seed(seed, log)
+        log.settings.update({
+            "stages": [s.settings() for s in stages], "repeat": repeat, "keep": cycles,
+            "start": start, "duration": duration,
+        })
+        tmp = dg.tmpdir()
+        ctx = dg.Context(fps=info.fps, width=info.width, height=info.height, seed=resolved_seed, tmp=tmp)
+        n_in = info.n_frames
+        if duration:
+            n_in = min(n_in, round(duration * info.fps))
+        if start:
+            n_in = max(0, min(n_in, info.n_frames - round(start * info.fps)))
+        print(f"{clip.name}: {info.width}x{info.height} @ {info.fps:g}fps, {n_in} frames")
+        for s in stages:
+            print(f"  {s.spec}")
+
+        written: list[tuple[int, Path]] = []
+        source = clip
+        frames_out = 0
+        for cycle in range(1, repeat + 1):
+            label = f"cycle {cycle}/{repeat}" if repeat > 1 else "degrading"
+            frames = dg.read(source, info.fps, *((start, duration) if cycle == 1 else (None, None)),
+                             size=(info.width, info.height))
+            lossless = tmp / f"cycle-{cycle % 2}.mkv"
+            with log.run(cycle=cycle) as entry:
+                frames_out = dg.write_lossless(dg.counted(dg.chain(frames, stages, ctx), n_in, label), lossless,
+                                               info.fps)
+                entry["frames"] = frames_out
+            if frames_out != n_in:
+                log.adjust(f"frames in cycle {cycle}", n_in, frames_out, "a stage changed the frame count")
+                print(f"  warning: cycle {cycle} gave {frames_out} frames, not {n_in}")
+            if cycle == repeat or cycle in cycles:
+                path = output if cycle == repeat else dg.kept_path(output, cycle)
+                dg.finish(lossless, path, info.fps, clip, start, duration)
+                written.append((cycle, path))
+                print(f"  cycle {cycle} -> {path}")
+            source = lossless
+
+        log.settings["written"] = {str(c): str(p.resolve()) for c, p in written}
+        log.segment("degraded", 0, frames_out, label="degraded")
+        if sheet:
+            picks = sorted({round(i * (frames_out - 1) / max(1, sheet - 1)) for i in range(sheet)})
+            rows = [video.read_frames(clip, round((start or 0) * info.fps) + f, 1, info.width, info.height)[0]
+                    for f in picks]
+            for _, path in written:
+                rows += [video.read_frames(path, f, 1, info.width, info.height)[0] for f in picks]
+            sheet_path = output.with_name(f"{output.stem}.sheet.png")
+            workdir.write_png(sheet_path, workdir.sheet(rows, columns=len(picks)))
+            print(f"  sheet -> {sheet_path}")
+        dg.cleanup(tmp)
+        log.write(output, info.fps)
+        print(f"Done: {output} (seed {resolved_seed})")
+
+
+@app.command()
+def autoencode(
+    clips: list[Path] = typer.Argument(..., exists=True, dir_okay=False, help="Footage to train on."),
+    name: str = typer.Option(..., "--name", help="Saved as models/autoencoder/<name>.pt, for degrade's ae:<name>."),
+    arch: str = typer.Option(
+        "dense", "--arch",
+        help="dense: the whole frame through one vector (Broad's); conv: a grid of cells, structure kept in place.",
+    ),
+    latent: int = typer.Option(
+        256, "--latent", min=1,
+        help="Bottleneck size: numbers per frame (dense) or channels per cell (conv). Smaller keeps less.",
+    ),
+    size: int = typer.Option(
+        256, "--size", min=32, help="Long side of the frames it trains and runs at (rounded to 2^depth).",
+    ),
+    depth: int = typer.Option(5, "--depth", min=1, max=7, help="Downsamplings by 2 before the bottleneck."),
+    width: int = typer.Option(32, "--width", min=8, help="Channels in the first layer, doubling per depth."),
+    steps: int = typer.Option(4000, "--steps", min=1, help="Training steps."),
+    batch: int = typer.Option(16, "--batch", min=1, help="Frames per step."),
+    lr: float = typer.Option(1e-3, "--lr", help="Learning rate (cosine decay to a tenth)."),
+    kl: float = typer.Option(1e-4, "--kl", min=0, help="KL weight; 0 is a plain autoencoder."),
+    flip: bool = typer.Option(False, "--flip", help="Randomly mirror frames left-right."),
+    every: int = typer.Option(1, "--every", min=1, help="Train on every Nth frame."),
+    preview_every: int = typer.Option(
+        500, "--preview-every", min=0,
+        help="Write <name>.train/step-NNNNNN.png (source above, reconstruction below) this often; 0 = never.",
+    ),
+    seed: int = typer.Option(0, "--seed"),
+) -> None:
+    """Train an autoencoder on your own footage, after Terence Broad's
+    Autoencoding Blade Runner, for `degrade -s ae:<name>`."""
+    from soto import autoencoder, config, degrade as dg, device, video
+
+    if arch not in autoencoder.ARCHS:
+        raise typer.BadParameter(f"one of {list(autoencoder.ARCHS)}", param_hint="--arch")
+    info = video.probe(clips[0])
+    w, h = autoencoder.working_size(info.width, info.height, size, 2**depth)
+    frames = []
+    for clip in clips:
+        ci = video.probe(clip)
+        frames += [dg._resize(f, w, h, "box") for i, f in enumerate(dg.read(clip, ci.fps)) if i % every == 0]
+    data = np.stack(frames)
+    out = config.AE_DIR / f"{name}.pt"
+    dev = device.pick()
+    print(f"Training {name} ({arch}, latent {latent}) on {len(data)} frames at {w}x{h} on {dev}: {steps} steps")
+    picks = data[np.linspace(0, len(data) - 1, min(4, len(data))).round().astype(int)]
+    previews = out.with_suffix(".train")
+
+    def on_preview(step, model):
+        import torch
+
+        x = torch.from_numpy(picks).to(dev).permute(0, 3, 1, 2).float() / 255
+        y = model(x, temperature=0)[0].clamp(0, 1).mul(255).round().byte().permute(0, 2, 3, 1).cpu().numpy()
+        workdir.write_png(previews / f"step-{step:06d}.png", workdir.sheet([*picks, *y], columns=len(picks)))
+
+    stats = autoencoder.train(data, out, arch=arch, latent=latent, depth=depth, base=width, steps=steps,
+                              batch=batch, lr=lr, kl=kl, flip=flip, dev=dev, preview_every=preview_every,
+                              on_preview=on_preview, seed=seed)
+    print(f"Done: {out} ({stats}); use it with `soto degrade CLIP -s ae:{name}`")
 
 
 from soto import takes as _takes  # noqa: E402

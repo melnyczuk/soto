@@ -94,6 +94,26 @@ VAE_DTYPES = ("bf16", "fp16", "fp32")
 # or copied in by hand from the older soto-pix2pixHD project (its
 # checkpoints/<name>/latest_net_G.pth).
 PIX2PIXHD_DIR = MODELS_DIR / "pix2pixhd"
+
+# `soto degrade`'s model-driven stages. None of these is fetched by `soto
+# setup`: each is downloaded the first time a stage asks for it.
+# Autoencoders trained on your own footage with `soto autoencode`, as
+# `<name>.pt`, for the `ae` stage.
+AE_DIR = MODELS_DIR / "autoencoder"
+# CompressAI's pretrained learned image codecs, for the `nic` stage
+# (BSD-3-Clause-Clear; 10-50MB each, from CompressAI's S3 bucket).
+NIC_DIR = MODELS_DIR / "nic"
+# Upscalers for the `upscale` stage, loaded with spandrel (already a ComfyUI
+# dependency). The named ones are Real-ESRGAN's (BSD-3-Clause; 17-67MB, from
+# its GitHub releases); a path to any model spandrel reads works too.
+UPSCALE_DIR = MODELS_DIR / "upscale"
+_ESRGAN = "https://github.com/xinntao/Real-ESRGAN/releases/download"
+UPSCALERS = {
+    "x4plus": f"{_ESRGAN}/v0.1.0/RealESRGAN_x4plus.pth",
+    "x2plus": f"{_ESRGAN}/v0.2.1/RealESRGAN_x2plus.pth",
+    "general": f"{_ESRGAN}/v0.2.5.0/realesr-general-x4v3.pth",
+    "anime": f"{_ESRGAN}/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth",
+}
 # Depth Anything V2 Small, for finding the subject in `expand`
 # (Apache-2.0; ~95MB, fetched by `soto setup`).
 DEPTH_MODEL_REPO = "depth-anything/Depth-Anything-V2-Small-hf"
@@ -266,3 +286,8 @@ EXPAND_PROMPT_TAIL = (
     "coherent scene, smooth continuous motion, high quality"
 )
 DEFAULT_EXPAND_PROMPT = EXPAND_PROMPT_TAIL
+
+# VAEs for `soto degrade`'s `vae` stage, by name, as files in models/vae/.
+# `wan` is the one `soto setup` already fetches for VACE, `flux` comes with
+# `setup --flux`; any other file ComfyUI can load as a VAE works by path.
+DEGRADE_VAES = {"wan": VAE_FILENAME, "flux": FLUX_VAE_FILENAME}

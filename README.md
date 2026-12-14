@@ -585,6 +585,94 @@ back gives exactly the frames the model produced, so splicing it is the same
 as if the generation had spliced them itself. At 832x480 it's about 0.5MB a
 frame.
 
+## Degrading footage through models
+
+`degrade` wears a clip down by running it through models, again and again.
+That can be an autoencoder trained on your own footage, a pretrained VAE, a
+learned image codec, or a super-resolution model. Each one is a round trip
+through an architecture: what survives is what its bottleneck can carry,
+and what comes back is what it learned to put there. There are no ffmpeg
+or JPEG stages. The losses are the models' own, not compression artefacts.
+
+```bash
+uv run soto autoencode clip.mp4 --name fire                    # train on the footage itself
+uv run soto degrade clip.mp4 -o out.mov -s ae:fire,n=10
+uv run soto degrade clip.mp4 -o out.mov -s vae:wan,n=8 -s nic:q=1 --repeat 10 --keep 1,5 --sheet 5
+uv run soto degrade --stages                                   # every kind and its keys
+```
+
+Each `-s` is a stage, `KIND[:VALUE,key=value,...]`, applied in order. A bare
+VALUE sets the kind's main key, which is the model. Every stage takes `n`,
+the number of times it's applied back to back. `--repeat` runs the whole
+chain again over its own output, and `--keep` also writes chosen cycles as
+`<output>.r005.mov` etc., so one run gives you several strengths. `--sheet
+N` writes `<output>.sheet.png`: N frames across the clip, with the source in
+the first row and each written cycle in the rows after it. `--start` and
+`--duration` (seconds) work on a stretch of the clip. The output's suffix
+picks how it's written (`.mov` ProRes 422 HQ, `.mkv` lossless FFV1, else
+H.264), and the clip's audio is carried over.
+
+| kind | what it does | keys (default) |
+|---|---|---|
+| `ae` | an autoencoder trained on footage with `soto autoencode` | `model` (its name), `temp` (0: decode the latent's mean; above 0, sample around it), `up` (filter back to the clip's size, `bicubic`), `batch` (8) |
+| `vae` | a pretrained VAE, encode and decode, via ComfyUI | `model` (`wan`, `flux`, or a path), `window` (frames per call: 33 for Wan, 8 for image VAEs), `quant` (0), `noise` (0) |
+| `nic` | a learned image codec (CompressAI) | `model` (`mbt2018-mean`; also `bmshj2018-factorized`, `bmshj2018-hyperprior`), `q` (1-8, 1), `metric` (`mse`, `ms-ssim`), `step` (1.0), `batch` (4) |
+| `upscale` | a super-resolution model and a plain resize | `model` (`x4plus`; also `x2plus`, `general`, `anime`, or a path to any model spandrel reads), `order` (`updown`: model up, resize down; `downup`: resize down, model up), `down` (`box`), `tile` (512) |
+
+### Training an autoencoder on your footage
+
+`autoencode` trains a small VAE on one or more clips, the way Terence
+Broad's *Autoencoding Blade Runner* trained one on the film it then
+reconstructed ([`autoencoder.py`](src/soto/autoencoder.py)). It's saved
+as `models/autoencoder/<name>.pt` for `-s ae:<name>`.
+
+- `--arch dense` (the default, Broad's shape) squeezes the whole frame
+  through one vector of `--latent` numbers. The decoder rebuilds the entire
+  picture from that.
+- `--arch conv` keeps a grid of cells, each 2^`--depth` pixels square
+  with `--latent` channels. Things stay where they are; what each cell can
+  hold is what's lost.
+- `--size` is the long side it trains and runs at. `ae` scales frames to
+  that size and back.
+- `--steps`, `--batch`, `--lr`, `--kl` (0 makes a plain autoencoder), `--flip`
+  and `--every` (train on every Nth frame) shape the training. `--width` sets
+  the first layer's channels. A model trained briefly or on little footage
+  keeps less. Every `--preview-every` steps it writes the source frames
+  above their reconstruction to `<name>.train/step-NNNNNN.png`.
+- Train it on the clip you'll run it on, on other footage, or on several
+  clips. Running footage it hasn't seen through it gives you that footage
+  rebuilt from what it learned elsewhere.
+
+On CPU, `--size 128 --width 16 --batch 8` takes about 0.2s a step. The
+defaults (`--size 256 --width 32 --batch 16`) are meant for MPS or CUDA.
+
+### The pretrained models
+
+- **`vae`** loads any VAE file ComfyUI recognises. `wan` is the Wan 2.1 VAE
+  `soto setup` already fetches, and `flux` is FLUX's, from `setup --flux`.
+  Wan's is a video VAE: it compresses time 4x as well as space 8x, and each
+  `window` (1 + a multiple of 4 frames) is encoded on its own, starting
+  fresh, so a window's edges can show in time. `quant` rounds the latent to
+  that step. `noise` adds Gaussian noise to the latent, as a fraction of the
+  latent's own spread, seeded by `--seed`.
+- **`nic`** runs the pretrained models from
+  [CompressAI](https://github.com/InterDigitalInc/CompressAI)'s zoo
+  (BSD-3-Clause-Clear), rebuilt in [`neural_codec.py`](src/soto/neural_codec.py)
+  because the `compressai` package pins numpy<2. A neural encoder maps the
+  frame to a latent, which is rounded, and a neural decoder rebuilds it. No
+  bitstream is written, since rounding gives the same picture a real encode
+  and decode would. `step` above 1 rounds the latent more coarsely than the
+  model was trained for. Weights (10-50MB) download to `models/nic/` on
+  first use.
+- **`upscale`**'s named models are Real-ESRGAN's (BSD-3-Clause), downloaded
+  to `models/upscale/` on first use. `downup` shrinks the frame and has the
+  model invent its way back up. `updown` on a 1080p clip makes 4K-or-larger
+  intermediates, so it's slow on MPS. Use `tile` to bound memory.
+- Every stage runs on CUDA, MPS or the CPU (`SOTO_DEVICE`). `soto-cloud
+  degrade ...` works like any other command. `degrade` also works under
+  `soto take run SCENE -- degrade clip.mp4 -s ...`, which writes the master
+  directly.
+
 ## Model choice: 1.3B vs the 14B GGUF checkpoints
 
 `--model 1.3b` (default) is fast: ~2.9-3.6s/step at small scale, and a real
