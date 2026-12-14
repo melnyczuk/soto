@@ -97,6 +97,9 @@ PIX2PIXHD_DIR = MODELS_DIR / "pix2pixhd"
 
 # `soto degrade`'s model-driven stages. None of these is fetched by `soto
 # setup`: each is downloaded the first time a stage asks for it.
+# Autoencoders trained on your own footage with `soto autoencode`, as
+# `<name>.pt`, for the `ae` stage.
+AE_DIR = MODELS_DIR / "autoencoder"
 # CompressAI's pretrained learned image codecs, for the `nic` stage
 # (BSD-3-Clause-Clear; 10-50MB each, from CompressAI's S3 bucket).
 NIC_DIR = MODELS_DIR / "nic"

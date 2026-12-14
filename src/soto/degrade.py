@@ -1,25 +1,25 @@
-"""`soto degrade`: computational generation loss, as a chain of stages.
+"""`soto degrade`: footage worn down by models, as a chain of stages.
+
+Every stage is a model's own round trip: an autoencoder trained on your
+footage (`soto autoencode`), a pretrained VAE, a learned image codec, or a
+super-resolution model. What survives is what the architecture can carry
+through its bottleneck; what comes back is what it learned to put there.
 
 Each stage is a spec, `KIND[:VALUE,key=value,...]`, where a bare VALUE sets
-the kind's main parameter. Every stage takes `n`, how many times it's applied
-back to back (generations), and the whole chain can be run again over its
-own output (`--repeat`):
+the kind's main parameter. Every stage takes `n`, how many times it's
+applied back to back (generations), and the whole chain can be run again
+over its own output (`--repeat`):
 
-    codec:h264,crf=45,n=50       re-encode 50 times through x264
-    jpeg:q=8,n=100,shift=3       JPEG 100 times, the 8x8 grid moving each time
-    resample:0.25,n=10           down to a quarter and back, 10 times
-    upscale:x4plus               Real-ESRGAN up 4x, then back down
+    ae:fire,n=10                 the `fire` autoencoder, 10 round trips
+    vae:wan,n=8                  Wan 2.1's video VAE, 8 round trips
     nic:mbt2018-mean,q=1,n=5     a learned image codec at its lowest bitrate
-    vae:wan,n=8                  Wan 2.1's video VAE, encode-decode 8 times
+    upscale:x4plus,order=downup  shrink, then Real-ESRGAN invents it back
 
-Frames stay uint8 (H, W, 3) at the clip's size between stages, and flow
-through the chain one at a time where a stage allows it (codec and vae
-stages need a run of frames: the whole clip, or a window).
+Frames stay uint8 (H, W, 3) at the clip's size between stages.
 """
 
 from __future__ import annotations
 
-import io
 import itertools
 import shutil
 import subprocess
@@ -132,187 +132,7 @@ class _FrameStage(Stage):
             yield frame
 
 
-# --- moving the block grid -------------------------------------------------
-
-_PAD = 16
-
-
-def _shifted(frame: np.ndarray, offset: int) -> np.ndarray:
-    """`frame` padded by reflection and cropped so its content sits `offset`
-    pixels (0-15) further from the top left than it would: a block codec's
-    8x8 or 16x16 grid then falls somewhere else on the picture."""
-    p = np.pad(frame, ((_PAD, _PAD), (_PAD, _PAD), (0, 0)), mode="reflect")
-    h, w = frame.shape[:2]
-    return np.ascontiguousarray(p[_PAD - offset:_PAD - offset + h + _PAD, _PAD - offset:_PAD - offset + w + _PAD])
-
-
-def _unshifted(frame: np.ndarray, offset: int, h: int, w: int) -> np.ndarray:
-    return np.ascontiguousarray(frame[offset:offset + h, offset:offset + w])
-
-
-def _offset(shift: int, generation: int) -> int | None:
-    return (generation * shift) % _PAD if shift else None
-
-
-# --- ffmpeg codecs ---------------------------------------------------------
-
-# name -> encoder args, which quality options it takes (and the ffmpeg flag
-# for each), the default quality, and the pixel format it's fed.
-_CODECS: dict[str, dict] = {
-    "h264": {"enc": ["-c:v", "libx264"], "crf": "-crf", "q": "-qp", "default": ("crf", 40), "preset": True},
-    "hevc": {"enc": ["-c:v", "libx265", "-x265-params", "log-level=error"], "crf": "-crf", "q": "-qp",
-             "default": ("crf", 40), "preset": True},
-    "vp9": {"enc": ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1"],
-            "crf": "-crf", "default": ("crf", 55)},
-    "av1": {"enc": ["-c:v", "libsvtav1", "-preset", "10"], "crf": "-crf", "default": ("crf", 55)},
-    "mpeg1": {"enc": ["-c:v", "mpeg1video"], "q": "-q:v", "default": ("q", 20)},
-    "mpeg2": {"enc": ["-c:v", "mpeg2video"], "q": "-q:v", "default": ("q", 20)},
-    "mpeg4": {"enc": ["-c:v", "mpeg4"], "q": "-q:v", "default": ("q", 20)},
-    "msmpeg4": {"enc": ["-c:v", "msmpeg4"], "q": "-q:v", "default": ("q", 20)},
-    "mjpeg": {"enc": ["-c:v", "mjpeg"], "q": "-q:v", "default": ("q", 20), "pix": "yuvj420p"},
-    "cinepak": {"enc": ["-c:v", "cinepak"], "default": None, "pix": "rgb24", "multiple": 4},
-    "msvideo1": {"enc": ["-c:v", "msvideo1"], "default": None, "pix": "rgb555le", "multiple": 4},
-}
-
-
-class Codec(Stage):
-    """Encodes the whole clip with an ffmpeg codec and decodes it again, `n`
-    times. One compressed file is on disk at a time."""
-
-    def validate(self) -> None:
-        c = self.p["codec"]
-        if c not in _CODECS:
-            raise ValueError(f"codec must be one of {', '.join(_CODECS)}, not {c!r}")
-        spec = _CODECS[c]
-        for key in ("crf", "q"):
-            if self.p[key] is not None and key not in spec:
-                takes = [k for k in ("crf", "q") if k in spec] + ["b"]
-                raise ValueError(f"{c} has no {key}: it takes {', '.join(takes) if spec['default'] else 'b'}")
-        if self.p["preset"] is not None and not spec.get("preset"):
-            raise ValueError(f"{c} has no preset")
-
-    def _args(self) -> list[str]:
-        p, spec = self.p, _CODECS[self.p["codec"]]
-        args = list(spec["enc"])
-        if spec.get("preset"):
-            args += ["-preset", str(p["preset"] or "veryfast")]
-        if p["b"] is not None:
-            args += ["-b:v", str(p["b"])]
-        elif p["q"] is not None:
-            args += [spec["q"], str(p["q"])]
-        elif p["crf"] is not None or spec["default"]:
-            key, default = ("crf", p["crf"]) if p["crf"] is not None else spec["default"]
-            args += [spec[key], str(default)]
-            if self.p["codec"] == "vp9":
-                args += ["-b:v", "0"]
-        if p["g"] is not None:
-            args += ["-g", str(p["g"])]
-        if p["bf"] is not None:
-            args += ["-bf", str(p["bf"])]
-        args += ["-pix_fmt", str(p["pix"] or spec.get("pix", "yuv420p"))]
-        return args
-
-    def _size(self, ctx: Context, offset: int | None) -> tuple[int, int]:
-        """The encoded frame's (width, height): shifted frames carry a
-        margin, and every codec needs even sizes, some multiples of 4."""
-        m = _CODECS[self.p["codec"]].get("multiple", 2)
-        extra = _PAD if offset is not None else 0
-        return -(-(ctx.width + extra) // m) * m, -(-(ctx.height + extra) // m) * m
-
-    def _prep(self, frame: np.ndarray, ctx: Context, offset: int | None) -> np.ndarray:
-        if offset is not None:
-            frame = _shifted(frame, offset)
-        w, h = self._size(ctx, offset)
-        if frame.shape[:2] != (h, w):
-            frame = np.pad(frame, ((0, h - frame.shape[0]), (0, w - frame.shape[1]), (0, 0)), mode="edge")
-        return frame
-
-    def _encode(self, frames: Frames, path: Path, ctx: Context, offset: int | None) -> int:
-        w, h = self._size(ctx, offset)
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
-               "-r", f"{ctx.fps}", "-i", "-", *self._args(), "-an", "-f", "nut", str(path)]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-        n = 0
-        try:
-            for frame in frames:
-                proc.stdin.write(self._prep(frame, ctx, offset).tobytes())
-                n += 1
-        finally:
-            proc.stdin.close()
-            if proc.wait() != 0:
-                raise RuntimeError(f"ffmpeg couldn't encode with {self.spec!r} (is its encoder in your ffmpeg?)")
-        return n
-
-    def _decode(self, path: Path, ctx: Context, offset: int | None, count: int) -> Frames:
-        w, h = self._size(ctx, offset)
-        cmd = ["ffmpeg", "-loglevel", "error", "-i", str(path), "-vsync", "0",
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-        size = w * h * 3
-        n = 0
-        try:
-            while n < count and len(raw := proc.stdout.read(size)) == size:
-                frame = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
-                yield _unshifted(frame, offset or 0, ctx.height, ctx.width)
-                n += 1
-        finally:
-            proc.kill()
-            proc.wait()
-            proc.stdout.close()
-        if n < count:
-            raise RuntimeError(f"{self.spec!r}: decoded {n} frames of {count}")
-
-    def apply(self, frames: Frames, ctx: Context) -> Frames:
-        files = [ctx.tmp / f"codec-{id(self)}-{i}.nut" for i in (0, 1)]
-        count = 0
-        for g in range(self.n):
-            offset = _offset(self.p["shift"], g)
-            count = self._encode(frames, files[g % 2], ctx, offset)
-            frames = self._decode(files[g % 2], ctx, offset, count)
-        return frames
-
-
-# --- image codecs, per frame -----------------------------------------------
-
-
-class _PillowCodec(_FrameStage):
-    format = ""
-
-    def _save(self, image, buf) -> None:
-        raise NotImplementedError
-
-    def once(self, frame: np.ndarray, generation: int, ctx: Context) -> np.ndarray:
-        from PIL import Image
-
-        offset = _offset(self.p.get("shift", 0), generation)
-        src = _shifted(frame, offset) if offset is not None else frame
-        buf = io.BytesIO()
-        self._save(Image.fromarray(src), buf)
-        out = np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert("RGB"))
-        return _unshifted(out, offset, ctx.height, ctx.width) if offset is not None else out
-
-
-class Jpeg(_PillowCodec):
-    def validate(self) -> None:
-        if not 1 <= self.p["q"] <= 100:
-            raise ValueError("jpeg q is 1-100")
-        if self.p["sub"] not in (0, 1, 2):
-            raise ValueError("jpeg sub is 0 (4:4:4), 1 (4:2:2) or 2 (4:2:0)")
-
-    def _save(self, image, buf) -> None:
-        image.save(buf, "JPEG", quality=int(self.p["q"]), subsampling=int(self.p["sub"]))
-
-
-class Webp(_PillowCodec):
-    def validate(self) -> None:
-        if not 0 <= self.p["q"] <= 100:
-            raise ValueError("webp q is 0-100")
-
-    def _save(self, image, buf) -> None:
-        image.save(buf, "WEBP", quality=int(self.p["q"]), method=int(self.p["method"]))
-
-
-# --- resampling ------------------------------------------------------------
+# --- resizing ---------------------------------------------------------------
 
 _FILTERS = ("nearest", "box", "bilinear", "hamming", "bicubic", "lanczos")
 
@@ -331,17 +151,46 @@ def _resize(frame: np.ndarray, w: int, h: int, flt: str) -> np.ndarray:
     return np.asarray(Image.fromarray(frame).resize((w, h), _filter(flt)))
 
 
-class Resample(_FrameStage):
-    def validate(self) -> None:
-        if not 0 < float(self.p["scale"]) < 1:
-            raise ValueError("resample's scale is between 0 and 1: how small it goes before coming back")
-        _filter(self.p["down"])
-        _filter(self.p["up"])
+# --- autoencoders trained on the footage ----------------------------------
 
-    def once(self, frame: np.ndarray, generation: int, ctx: Context) -> np.ndarray:
-        s = float(self.p["scale"])
-        w, h = max(1, round(ctx.width * s)), max(1, round(ctx.height * s))
-        return _resize(_resize(frame, w, h, self.p["down"]), ctx.width, ctx.height, self.p["up"])
+
+class Autoencoder(Stage):
+    """Runs frames through an autoencoder from `soto autoencode`, at the size
+    it was trained at, `n` times, and back to the clip's size. `temp` 0
+    decodes the latent's mean; above 0 it samples around it, that much
+    of the learned spread, seeded."""
+
+    def validate(self) -> None:
+        if self.p["model"] is None:
+            raise ValueError("ae needs a model: ae:NAME, trained with `soto autoencode CLIP --name NAME`")
+        if float(self.p["temp"]) < 0:
+            raise ValueError("ae temp is 0 or more")
+
+    def apply(self, frames: Frames, ctx: Context) -> Frames:
+        import torch
+
+        from soto import autoencoder, config
+
+        name = str(self.p["model"])
+        path = config.AE_DIR / f"{name}.pt"
+        if not path.is_file():
+            path = Path(name).expanduser()
+        if not path.is_file():
+            raise ValueError(f"ae {name!r}: no {config.AE_DIR / (name + '.pt')}; train one with `soto autoencode`")
+        model = autoencoder.load(path, ctx.device)
+        w, h = model.cfg["width"], model.cfg["height"]
+        temp = float(self.p["temp"])
+        gen = torch.Generator().manual_seed(ctx.seed)
+        batch = max(1, int(self.p["batch"]))
+        it = iter(frames)
+        while chunk := list(itertools.islice(it, batch)):
+            small = np.stack([_resize(f, w, h, "box") for f in chunk])
+            x = torch.from_numpy(small).to(ctx.device).permute(0, 3, 1, 2).float() / 255
+            with torch.inference_mode():
+                for _ in range(self.n):
+                    x = model(x, temperature=temp, generator=gen)[0].clamp(0, 1)
+            out = (x * 255).round().byte().permute(0, 2, 3, 1).cpu().numpy()
+            yield from (_resize(f, ctx.width, ctx.height, str(self.p["up"])) for f in out)
 
 
 # --- learned upscalers -----------------------------------------------------
@@ -513,18 +362,10 @@ class Vae(Stage):
 
 # --- the kinds -------------------------------------------------------------
 
-_SHIFT = "shift: move the block grid this many px each generation (0 = still)"
-
 KINDS: dict[str, Kind] = {
-    "codec": Kind("codec", {"codec": "h264", "crf": None, "q": None, "b": None, "preset": None, "g": None,
-                            "bf": None, "pix": None, "shift": 0},
-                  f"ffmpeg re-encode: codec ({', '.join(_CODECS)}), crf or q or b (bitrate, e.g. 200k), "
-                  f"preset (x264/x265), g (keyframe interval), bf (B-frames), pix (pixel format), {_SHIFT}"),
-    "jpeg": Kind("q", {"q": 10, "sub": 2, "shift": 0},
-                 f"JPEG per frame: q (1-100), sub (chroma subsampling 0/1/2), {_SHIFT}"),
-    "webp": Kind("q", {"q": 10, "method": 4, "shift": 0}, f"lossy WebP per frame: q (0-100), method (0-6), {_SHIFT}"),
-    "resample": Kind("scale", {"scale": 0.5, "down": "box", "up": "bicubic"},
-                     f"down to scale and back up: down and up filters ({', '.join(_FILTERS)})"),
+    "ae": Kind("model", {"model": None, "temp": 0.0, "batch": 8, "up": "bicubic"},
+               "an autoencoder trained on footage with `soto autoencode`: model (its name or a path), "
+               "temp (latent sampling, 0 = the mean), up (filter back to the clip's size)"),
     "upscale": Kind("model", {"model": "x4plus", "order": "updown", "down": "box", "tile": 512},
                     "super-resolution and back: model (x4plus, x2plus, general, anime, or a path), "
                     "order (updown, downup), down filter, tile (px, 0 = whole frame)"),
@@ -535,8 +376,7 @@ KINDS: dict[str, Kind] = {
                 "VAE round trip via ComfyUI: model (wan, flux, or a path), window (frames per call; "
                 "wan 33, image VAEs 8), quant (latent rounding step), noise (latent noise, x its spread)"),
 }
-for _name, _cls in (("codec", Codec), ("jpeg", Jpeg), ("webp", Webp), ("resample", Resample),
-                    ("upscale", Upscale), ("nic", Nic), ("vae", Vae)):
+for _name, _cls in (("ae", Autoencoder), ("vae", Vae), ("nic", Nic), ("upscale", Upscale)):
     KINDS[_name].make = _cls
 
 

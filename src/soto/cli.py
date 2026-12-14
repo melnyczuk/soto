@@ -5,6 +5,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import typer
 
 from soto import config, workdir
@@ -817,7 +818,7 @@ def dream(
     your own with `soto train`)."""
     import torch
 
-    from soto import pix2pixhd, video
+    from soto import device as soto_device, pix2pixhd, video
 
     _check_lossless_output(output)
     log = RunLog("dream", enabled=not no_metadata)
@@ -947,7 +948,7 @@ def train(
     import numpy as np
     import torch
 
-    from soto import pix2pixhd, pix2pixhd_train as pt, video
+    from soto import device as soto_device, pix2pixhd, pix2pixhd_train as pt, video
 
     if resume and init:
         raise typer.BadParameter("--resume continues from its own saved state, so it can't take --init too",
@@ -1656,8 +1657,8 @@ def crossfade(
 
 _DEGRADE_STAGE_HELP = (
     "A stage, KIND[:VALUE,key=value,...]; repeat -s for a chain, applied in order. Every stage takes n= "
-    "(generations: how many times it's applied back to back). Kinds: codec, jpeg, webp, resample, upscale, "
-    "nic, vae; `soto degrade --stages` lists their keys. E.g. -s codec:h264,crf=45,n=50 -s resample:0.5"
+    "(generations: how many times it's applied back to back). Kinds: ae, vae, nic, upscale; "
+    "`soto degrade --stages` lists their keys. E.g. -s ae:fire,n=10 -s nic:q=1"
 )
 
 
@@ -1699,9 +1700,9 @@ def degrade(
     list_stages: bool = typer.Option(False, "--stages", help="List the stage kinds and their keys, and exit."),
     no_metadata: bool = typer.Option(False, "--no-metadata", help=_NO_METADATA_HELP),
 ) -> None:
-    """Degrade a clip through a chain of lossy stages, again and again:
-    ffmpeg codecs, JPEG/WebP, resampling, learned upscalers and image codecs,
-    and VAE round trips. Generation loss, made to order."""
+    """Wear a clip down through models, again and again: autoencoders
+    trained on your footage, pretrained VAEs, learned image codecs and
+    super-resolution. What survives is what each architecture can carry."""
     from soto import degrade as dg
 
     if list_stages:
@@ -1710,7 +1711,7 @@ def degrade(
     if clip is None:
         raise typer.BadParameter("give a clip", param_hint="CLIP")
     if not stage:
-        raise typer.BadParameter("give at least one stage, e.g. -s codec:h264,crf=45,n=50", param_hint="--stage")
+        raise typer.BadParameter("give at least one stage, e.g. -s ae:fire,n=10", param_hint="--stage")
     try:
         stages = [dg.parse(s) for s in stage]
     except ValueError as e:
@@ -1779,6 +1780,67 @@ def degrade(
         dg.cleanup(tmp)
         log.write(output, info.fps)
         print(f"Done: {output} (seed {resolved_seed})")
+
+
+@app.command()
+def autoencode(
+    clips: list[Path] = typer.Argument(..., exists=True, dir_okay=False, help="Footage to train on."),
+    name: str = typer.Option(..., "--name", help="Saved as models/autoencoder/<name>.pt, for degrade's ae:<name>."),
+    arch: str = typer.Option(
+        "dense", "--arch",
+        help="dense: the whole frame through one vector (Broad's); conv: a grid of cells, structure kept in place.",
+    ),
+    latent: int = typer.Option(
+        256, "--latent", min=1,
+        help="Bottleneck size: numbers per frame (dense) or channels per cell (conv). Smaller keeps less.",
+    ),
+    size: int = typer.Option(
+        256, "--size", min=32, help="Long side of the frames it trains and runs at (rounded to 2^depth).",
+    ),
+    depth: int = typer.Option(5, "--depth", min=1, max=7, help="Downsamplings by 2 before the bottleneck."),
+    width: int = typer.Option(32, "--width", min=8, help="Channels in the first layer, doubling per depth."),
+    steps: int = typer.Option(4000, "--steps", min=1, help="Training steps."),
+    batch: int = typer.Option(16, "--batch", min=1, help="Frames per step."),
+    lr: float = typer.Option(1e-3, "--lr", help="Learning rate (cosine decay to a tenth)."),
+    kl: float = typer.Option(1e-4, "--kl", min=0, help="KL weight; 0 is a plain autoencoder."),
+    flip: bool = typer.Option(False, "--flip", help="Randomly mirror frames left-right."),
+    every: int = typer.Option(1, "--every", min=1, help="Train on every Nth frame."),
+    preview_every: int = typer.Option(
+        500, "--preview-every", min=0,
+        help="Write <name>.train/step-NNNNNN.png (source above, reconstruction below) this often; 0 = never.",
+    ),
+    seed: int = typer.Option(0, "--seed"),
+) -> None:
+    """Train an autoencoder on your own footage, after Terence Broad's
+    Autoencoding Blade Runner, for `degrade -s ae:<name>`."""
+    from soto import autoencoder, config, degrade as dg, device, video
+
+    if arch not in autoencoder.ARCHS:
+        raise typer.BadParameter(f"one of {list(autoencoder.ARCHS)}", param_hint="--arch")
+    info = video.probe(clips[0])
+    w, h = autoencoder.working_size(info.width, info.height, size, 2**depth)
+    frames = []
+    for clip in clips:
+        ci = video.probe(clip)
+        frames += [dg._resize(f, w, h, "box") for i, f in enumerate(dg.read(clip, ci.fps)) if i % every == 0]
+    data = np.stack(frames)
+    out = config.AE_DIR / f"{name}.pt"
+    dev = device.pick()
+    print(f"Training {name} ({arch}, latent {latent}) on {len(data)} frames at {w}x{h} on {dev}: {steps} steps")
+    picks = data[np.linspace(0, len(data) - 1, min(4, len(data))).round().astype(int)]
+    previews = out.with_suffix(".train")
+
+    def on_preview(step, model):
+        import torch
+
+        x = torch.from_numpy(picks).to(dev).permute(0, 3, 1, 2).float() / 255
+        y = model(x, temperature=0)[0].clamp(0, 1).mul(255).round().byte().permute(0, 2, 3, 1).cpu().numpy()
+        workdir.write_png(previews / f"step-{step:06d}.png", workdir.sheet([*picks, *y], columns=len(picks)))
+
+    stats = autoencoder.train(data, out, arch=arch, latent=latent, depth=depth, base=width, steps=steps,
+                              batch=batch, lr=lr, kl=kl, flip=flip, dev=dev, preview_every=preview_every,
+                              on_preview=on_preview, seed=seed)
+    print(f"Done: {out} ({stats}); use it with `soto degrade CLIP -s ae:{name}`")
 
 
 from soto import takes as _takes  # noqa: E402
