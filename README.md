@@ -585,6 +585,71 @@ back gives exactly the frames the model produced, so splicing it is the same
 as if the generation had spliced them itself. At 832x480 it's about 0.5MB a
 frame.
 
+## Degrading footage
+
+`degrade` runs a clip through a chain of lossy stages, as many times as you
+like, for generation loss made to order: ffmpeg codecs, JPEG and WebP,
+resampling, learned upscalers, learned image codecs and VAE round trips. It
+works on the whole clip at its own size and writes the result directly, so
+there's no `crossfade` step.
+
+```bash
+uv run soto degrade clip.mp4 -o out.mov -s codec:h264,crf=45,n=50
+uv run soto degrade clip.mp4 -o out.mov -s upscale:x4plus -s codec:mpeg2,q=25 --repeat 20 --keep 1,5,10 --sheet 5
+uv run soto degrade --stages          # every kind and its keys
+```
+
+Each `-s` is a stage, `KIND[:VALUE,key=value,...]`, applied in order. A bare
+VALUE sets the kind's main key (the codec, quality or model). Every stage
+takes `n`, the number of times it's applied back to back. `--repeat` runs
+the whole chain again over its own output, and `--keep` also writes chosen
+cycles as `<output>.r005.mov` etc., so one run gives you several strengths.
+`--sheet N` writes `<output>.sheet.png`: N frames across the clip, with the
+source in the first row and each written cycle in the rows after it.
+`--start` and `--duration` (seconds) work on a stretch of the clip. The
+output's suffix picks the codec (`.mov` ProRes 422 HQ, `.mkv` lossless
+FFV1, else H.264), and the clip's audio is carried over.
+
+| kind | what it does | keys (default) |
+|---|---|---|
+| `codec` | ffmpeg encode and decode of the whole clip | codec (`h264`; also `hevc`, `vp9`, `av1`, `mpeg1`, `mpeg2`, `mpeg4`, `msmpeg4`, `mjpeg`, `cinepak`, `msvideo1`), `crf` / `q` / `b` (bitrate, e.g. `200k`), `preset` (x264/x265, `veryfast`), `g` (keyframe interval), `bf` (B-frames), `pix` (pixel format, `yuv420p`), `shift` |
+| `jpeg` | JPEG per frame (Pillow) | `q` (10), `sub` (chroma subsampling 0/1/2, 2), `shift` |
+| `webp` | lossy WebP per frame | `q` (10), `method` (4), `shift` |
+| `resample` | down to `scale` and back up | `scale` (0.5), `down` (`box`), `up` (`bicubic`); filters `nearest`, `box`, `bilinear`, `hamming`, `bicubic`, `lanczos` |
+| `upscale` | a super-resolution model and a plain resize | `model` (`x4plus`; also `x2plus`, `general`, `anime`, or a path to any model spandrel reads), `order` (`updown`: model up, resize down; `downup`: resize down, model up), `down` (`box`), `tile` (512) |
+| `nic` | a learned image codec (CompressAI) | `model` (`mbt2018-mean`; also `bmshj2018-factorized`, `bmshj2018-hyperprior`), `q` (1-8, 1), `metric` (`mse`, `ms-ssim`), `step` (1.0), `batch` (4) |
+| `vae` | VAE encode and decode, via ComfyUI | `model` (`wan`, `flux`, or a path), `window` (frames per call: 33 for Wan, 8 for image VAEs), `quant` (0), `noise` (0) |
+
+Notes on the knobs:
+
+- **Re-encoding with the same settings settles down.** A JPEG or MPEG
+  frame that's been through the same quantiser once mostly comes back the
+  same the next time. `shift=K` moves the picture K pixels against the
+  codec's block grid each generation (wrapping at 16), so the losses keep
+  adding up instead of settling.
+- **`nic`** runs the pretrained models from
+  [CompressAI](https://github.com/InterDigitalInc/CompressAI)'s zoo
+  (BSD-3-Clause-Clear), rebuilt in [`neural_codec.py`](src/soto/neural_codec.py)
+  because the `compressai` package pins numpy<2. No bitstream is written:
+  rounding the latent gives the same picture a real encode and decode would.
+  `step` above 1 rounds the latent more coarsely than the model was trained
+  for, which goes below its lowest bitrate. Weights (10-50MB) download to
+  `models/nic/` on first use.
+- **`upscale`**'s named models are Real-ESRGAN's (BSD-3-Clause), downloaded
+  to `models/upscale/` on first use. `updown` on a 1080p clip makes 4K-or-
+  larger intermediates, so it's slow on MPS. Use `tile` to bound memory.
+- **`vae`** loads any VAE file ComfyUI recognises. `wan` is the Wan 2.1 VAE
+  `soto setup` already fetches, and `flux` is FLUX's, from `setup --flux`.
+  Wan's is a video VAE: it compresses time 4x as well as space 8x, and each
+  `window` (1 + a multiple of 4 frames) is encoded on its own, starting
+  fresh, so a window's edges can show in time. `quant` rounds the latent to
+  that step. `noise` adds Gaussian noise to the latent, as a fraction of the
+  latent's own spread, seeded by `--seed`.
+- Torch stages run on CUDA, MPS or the CPU (`SOTO_DEVICE`). The ffmpeg and
+  Pillow stages only need the CPU. `soto-cloud degrade ...` works like any
+  other command. `degrade` also works under `soto take run SCENE -- degrade
+  clip.mp4 -s ...`, which writes the master directly.
+
 ## Model choice: 1.3B vs the 14B GGUF checkpoints
 
 `--model 1.3b` (default) is fast: ~2.9-3.6s/step at small scale, and a real

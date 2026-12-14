@@ -1654,6 +1654,133 @@ def crossfade(
         _print_done(output, None, None, log, info.fps, generated=False)
 
 
+_DEGRADE_STAGE_HELP = (
+    "A stage, KIND[:VALUE,key=value,...]; repeat -s for a chain, applied in order. Every stage takes n= "
+    "(generations: how many times it's applied back to back). Kinds: codec, jpeg, webp, resample, upscale, "
+    "nic, vae; `soto degrade --stages` lists their keys. E.g. -s codec:h264,crf=45,n=50 -s resample:0.5"
+)
+
+
+def _parse_cycles(spec: str, repeat: int) -> list[int]:
+    try:
+        cycles = sorted({int(x) for x in spec.split(",") if x.strip()})
+    except ValueError:
+        raise typer.BadParameter("a list of cycle numbers, e.g. 1,5,20", param_hint="--keep") from None
+    if any(not 1 <= c <= repeat for c in cycles):
+        raise typer.BadParameter(f"cycles are 1 to --repeat ({repeat})", param_hint="--keep")
+    return cycles
+
+
+@app.command()
+def degrade(
+    clip: Path = typer.Argument(None, exists=True, dir_okay=False, help="Clip to degrade."),
+    output: Path = typer.Option(
+        None, "-o", "--output",
+        help="Output path: .mov is ProRes 422 HQ (for Resolve), .mkv lossless FFV1, anything else H.264. "
+        "Default outputs/<clip name>-degraded.mov.",
+    ),
+    stage: list[str] = typer.Option(None, "-s", "--stage", help=_DEGRADE_STAGE_HELP),
+    repeat: int = typer.Option(
+        1, "--repeat", min=1, help="Run the whole chain this many times, each cycle over the last one's output."
+    ),
+    keep: str = typer.Option(
+        None, "--keep",
+        help="Also write these cycles of --repeat (e.g. 1,5,20), as <output>.r005.<ext> etc., to compare "
+        "strengths from one run. The last cycle is always the output itself.",
+    ),
+    start: float = typer.Option(None, "--start", min=0, help="Start this many seconds into the clip."),
+    duration: float = typer.Option(None, "--duration", min=0, help="Only this many seconds of the clip."),
+    sheet: int = typer.Option(
+        0, "--sheet", min=0,
+        help="Also write <output>.sheet.png: this many frames across the clip, one row for the source and one "
+        "for each written cycle, in order.",
+    ),
+    seed: int = typer.Option(None, "--seed", help="Seed for the stages that use randomness (vae noise)."),
+    list_stages: bool = typer.Option(False, "--stages", help="List the stage kinds and their keys, and exit."),
+    no_metadata: bool = typer.Option(False, "--no-metadata", help=_NO_METADATA_HELP),
+) -> None:
+    """Degrade a clip through a chain of lossy stages, again and again:
+    ffmpeg codecs, JPEG/WebP, resampling, learned upscalers and image codecs,
+    and VAE round trips. Generation loss, made to order."""
+    from soto import degrade as dg
+
+    if list_stages:
+        print(dg.stages_help())
+        raise typer.Exit()
+    if clip is None:
+        raise typer.BadParameter("give a clip", param_hint="CLIP")
+    if not stage:
+        raise typer.BadParameter("give at least one stage, e.g. -s codec:h264,crf=45,n=50", param_hint="--stage")
+    try:
+        stages = [dg.parse(s) for s in stage]
+    except ValueError as e:
+        raise typer.BadParameter(str(e), param_hint="--stage") from None
+    cycles = _parse_cycles(keep, repeat) if keep else []
+    if output is None:
+        output = Path("outputs") / f"{clip.stem}-degraded.mov"
+    if output.resolve() == clip.resolve():
+        raise typer.BadParameter("must not be the clip itself", param_hint="--output")
+
+    from soto import video
+
+    log = RunLog("degrade", enabled=not no_metadata)
+    with log.guard(output):
+        info = video.probe(clip)
+        log.input("clip", clip, info, [])
+        resolved_seed = _resolve_seed(seed, log)
+        log.settings.update({
+            "stages": [s.settings() for s in stages], "repeat": repeat, "keep": cycles,
+            "start": start, "duration": duration,
+        })
+        tmp = dg.tmpdir()
+        ctx = dg.Context(fps=info.fps, width=info.width, height=info.height, seed=resolved_seed, tmp=tmp)
+        n_in = info.n_frames
+        if duration:
+            n_in = min(n_in, round(duration * info.fps))
+        if start:
+            n_in = max(0, min(n_in, info.n_frames - round(start * info.fps)))
+        print(f"{clip.name}: {info.width}x{info.height} @ {info.fps:g}fps, {n_in} frames")
+        for s in stages:
+            print(f"  {s.spec}")
+
+        written: list[tuple[int, Path]] = []
+        source = clip
+        frames_out = 0
+        for cycle in range(1, repeat + 1):
+            label = f"cycle {cycle}/{repeat}" if repeat > 1 else "degrading"
+            frames = dg.read(source, info.fps, *((start, duration) if cycle == 1 else (None, None)),
+                             size=(info.width, info.height))
+            lossless = tmp / f"cycle-{cycle % 2}.mkv"
+            with log.run(cycle=cycle) as entry:
+                frames_out = dg.write_lossless(dg.counted(dg.chain(frames, stages, ctx), n_in, label), lossless,
+                                               info.fps)
+                entry["frames"] = frames_out
+            if frames_out != n_in:
+                log.adjust(f"frames in cycle {cycle}", n_in, frames_out, "a stage changed the frame count")
+                print(f"  warning: cycle {cycle} gave {frames_out} frames, not {n_in}")
+            if cycle == repeat or cycle in cycles:
+                path = output if cycle == repeat else dg.kept_path(output, cycle)
+                dg.finish(lossless, path, info.fps, clip, start, duration)
+                written.append((cycle, path))
+                print(f"  cycle {cycle} -> {path}")
+            source = lossless
+
+        log.settings["written"] = {str(c): str(p.resolve()) for c, p in written}
+        log.segment("degraded", 0, frames_out, label="degraded")
+        if sheet:
+            picks = sorted({round(i * (frames_out - 1) / max(1, sheet - 1)) for i in range(sheet)})
+            rows = [video.read_frames(clip, round((start or 0) * info.fps) + f, 1, info.width, info.height)[0]
+                    for f in picks]
+            for _, path in written:
+                rows += [video.read_frames(path, f, 1, info.width, info.height)[0] for f in picks]
+            sheet_path = output.with_name(f"{output.stem}.sheet.png")
+            workdir.write_png(sheet_path, workdir.sheet(rows, columns=len(picks)))
+            print(f"  sheet -> {sheet_path}")
+        dg.cleanup(tmp)
+        log.write(output, info.fps)
+        print(f"Done: {output} (seed {resolved_seed})")
+
+
 from soto import takes as _takes  # noqa: E402
 
 app.add_typer(_takes.app, name="take")
